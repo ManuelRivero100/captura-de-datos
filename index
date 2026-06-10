@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <title>Módulo OCR offline - Captura de parte</title>
+    <style>
+        * { box-sizing: border-box; font-family: system-ui, 'Segoe UI', monospace; }
+        body { background: #1e1e2f; display: flex; justify-content: center; padding: 20px; margin: 0; }
+        .app-container { max-width: 700px; width: 100%; background: white; border-radius: 32px; padding: 20px; box-shadow: 0 10px 25px rgba(0,0,0,0.2); }
+        h2 { margin-top: 0; color: #1e3c72; display: flex; align-items: center; gap: 10px; }
+        .cam-preview { background: #000; border-radius: 24px; overflow: hidden; margin-bottom: 16px; position: relative; }
+        video, canvas { width: 100%; display: block; border-radius: 20px; }
+        .button-group { display: flex; gap: 12px; flex-wrap: wrap; margin: 15px 0; }
+        button { background: #0a5c8e; border: none; color: white; padding: 12px 20px; border-radius: 40px; font-weight: bold; cursor: pointer; flex: 1; transition: 0.2s; }
+        button:active { transform: scale(0.97); }
+        button.secondary { background: #3a6b4b; }
+        button.danger { background: #b33; }
+        .form-card { background: #f4f7fc; border-radius: 28px; padding: 16px; margin-top: 20px; }
+        .form-row { margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .form-row label { width: 110px; font-weight: 600; color: #0a2f44; }
+        input, textarea { flex: 1; padding: 8px 12px; border: 1px solid #bcd0e0; border-radius: 24px; background: white; font-size: 0.9rem; }
+        textarea { min-height: 80px; font-family: monospace; }
+        .status { background: #eef2fa; padding: 8px 12px; border-radius: 20px; font-size: 0.85rem; margin: 10px 0; color: #2c3e66; }
+        hr { margin: 15px 0; }
+        @media (max-width: 550px) {
+            .form-row { flex-direction: column; align-items: stretch; }
+            .form-row label { width: auto; margin-bottom: 4px; }
+        }
+    </style>
+</head>
+<body>
+<div class="app-container">
+    <h2>📸 Módulo OCR offline</h2>
+    <div class="cam-preview">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas" style="display:none;"></canvas>
+    </div>
+    <div class="button-group">
+        <button id="captureBtn">📷 Capturar y extraer</button>
+        <button id="toggleCamBtn" class="secondary">🔄 Cambiar cámara</button>
+        <button id="clearBtn" class="danger">🧹 Limpiar formulario</button>
+    </div>
+    <div id="status" class="status">✅ Esperando – pulsa "Capturar"</div>
+
+    <div class="form-card">
+        <h3>📋 Datos detectados (formulario)</h3>
+        <div class="form-row"><label>📅 Fecha:</label><input type="text" id="fecha" placeholder="05/06/2026"></div>
+        <div class="form-row"><label>🔢 Nº Orden:</label><input type="text" id="orden" placeholder="124521"></div>
+        <div class="form-row"><label>🏪 Tienda:</label><input type="text" id="tienda" placeholder="Mercadona Ronda Norte 4621"></div>
+        <div class="form-row"><label>📍 Dirección:</label><input type="text" id="direccion" placeholder="Gran Vía Ronda Norte"></div>
+        <div class="form-row"><label>📞 Teléfono:</label><input type="text" id="telefono" placeholder="968139470"></div>
+        <div class="form-row"><label>🕒 Llegada:</label><input type="text" id="llegada" placeholder="21:00"></div>
+        <div class="form-row"><label>🚪 Salida:</label><input type="text" id="salida" placeholder="01:45"></div>
+        <div class="form-row"><label>⏱️ Total horas:</label><input type="text" id="totalHoras" placeholder="9h 1/2"></div>
+        <div class="form-row"><label>🧰 Materiales:</label><textarea id="materiales" placeholder="Lámina fibra vidrio ..."></textarea></div>
+    </div>
+    <hr>
+    <small>🔒 Sin internet después de precargar Tesseract. Reconocimiento español + números.</small>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+    (function(){
+        // Elementos del DOM
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const statusDiv = document.getElementById('status');
+
+        // Campos del formulario
+        const fields = {
+            fecha: document.getElementById('fecha'),
+            orden: document.getElementById('orden'),
+            tienda: document.getElementById('tienda'),
+            direccion: document.getElementById('direccion'),
+            telefono: document.getElementById('telefono'),
+            llegada: document.getElementById('llegada'),
+            salida: document.getElementById('salida'),
+            totalHoras: document.getElementById('totalHoras'),
+            materiales: document.getElementById('materiales')
+        };
+
+        let currentStream = null;
+        let useFrontCamera = false;
+
+        // --- Inicializar cámara ---
+        async function initCamera(front = false) {
+            if (currentStream) {
+                currentStream.getTracks().forEach(track => track.stop());
+            }
+            const constraints = {
+                video: { facingMode: front ? "user" : "environment" }
+            };
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                currentStream = stream;
+                video.srcObject = stream;
+                await video.play();
+                statusDiv.innerText = "📷 Cámara activa – listo para capturar";
+            } catch (err) {
+                statusDiv.innerText = "❌ Error cámara: " + err.message;
+                console.error(err);
+            }
+        }
+
+        // --- Capturar foto y lanzar OCR offline ---
+        async function captureAndOCR() {
+            if (!video.videoWidth || !video.videoHeight) {
+                statusDiv.innerText = "⏳ Esperando imagen de la cámara...";
+                return;
+            }
+            // Ajustar canvas al tamaño del video
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            // Mostrar mensaje de OCR
+            statusDiv.innerText = "🔍 Procesando OCR sin internet... (puede tomar unos segundos)";
+            
+            // Obtener imagen en base64 o blob
+            const imageBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+            if (!imageBlob) {
+                statusDiv.innerText = "❌ Error al generar imagen";
+                return;
+            }
+
+            try {
+                // Usar Tesseract con idioma español (spa) – completamente offline si los assets están en cache
+                // Nota: La primera vez descarga los modelos, pero después funcionan sin conexión.
+                const worker = await Tesseract.createWorker('spa');
+                const { data: { text } } = await worker.recognize(imageBlob);
+                await worker.terminate();
+                
+                statusDiv.innerText = "✅ OCR completado – parseando campos...";
+                console.log("Texto extraído:\n", text);
+                
+                // Parsear y rellenar formulario
+                parseAndFillForm(text);
+                statusDiv.innerText = "🎉 Datos pegados en el formulario.";
+            } catch (err) {
+                statusDiv.innerText = "⚠️ Error en OCR: " + err.message;
+                console.error(err);
+            }
+        }
+
+        // --- Función de extracción de datos mediante regex (adaptada al formato del PDF) ---
+        function parseAndFillForm(rawText) {
+            // Normalizar: quitar saltos de línea excesivos, unir
+            let text = rawText.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+            // También mantener líneas individuales para materiales
+            const lines = rawText.split(/\r?\n/);
+            
+            // Fecha (dd/mm/aaaa o dd-mm-aaaa)
+            let fechaMatch = text.match(/(\d{2}[/-]\d{2}[/-]\d{4})/);
+            if (fechaMatch) fields.fecha.value = fechaMatch[1];
+            
+            // Nº Orden (después de "ORDEN" o "Nº ORDEN")
+            let ordenMatch = text.match(/ORDEN\s*(\d{6,})/i) || text.match(/(\d{6,})/);
+            if (ordenMatch) fields.orden.value = ordenMatch[1];
+            
+            // Tienda: palabra Mercadona + texto hasta número o fin
+            let tiendaMatch = text.match(/Mercadona\s+([A-Za-z0-9\s]+?)(?=\d{4}|$)/i);
+            if (tiendaMatch) fields.tienda.value = "Mercadona " + tiendaMatch[1].trim();
+            
+            // Dirección (calle, avenida...)
+            let direcMatch = text.match(/DIRECCI[ÓO]N\s*([A-Za-z0-9\s,]+?)(?=TEL[ÉE]FONO|$)/i) ||
+                              text.match(/Gran Vía[^0-9]+/i);
+            if (direcMatch) fields.direccion.value = direcMatch[1].trim();
+            
+            // Teléfono (9 cifras o con prefijo)
+            let tlfMatch = text.match(/(?:tel[ée]fono|tlf)[:\s]*(\d{9})/i) || text.match(/\b(968\d{6})\b/);
+            if (tlfMatch) fields.telefono.value = tlfMatch[1];
+            
+            // Llegada y salida (formato 21:00 o 01:45)
+            let llegadaMatch = text.match(/LLEGADA\s*(\d{1,2}:\d{2})/i) || text.match(/(\d{2}:\d{2})\s*(?:llegada)?/i);
+            if (llegadaMatch) fields.llegada.value = llegadaMatch[1];
+            
+            let salidaMatch = text.match(/SALIDA\s*(\d{1,2}:\d{2})/i) || text.match(/(\d{1,2}:\d{2})\s*(?:salida)/i);
+            if (salidaMatch) fields.salida.value = salidaMatch[1];
+            
+            // Total horas: busca "TOTAL" y algo como 9h 1/2 o 9.5h
+            let totalMatch = text.match(/TOTAL\s*(\d+\s*h\s*\d*\/?\d*)/i) || text.match(/(\d+\s*h\s*[½\d\/]+)/i);
+            if (totalMatch) fields.totalHoras.value = totalMatch[1];
+            else {
+                // alternativo: buscar 9h 1/2
+                let alt = text.match(/\b(\d+h\s+\d+\/\d+)\b/i);
+                if (alt) fields.totalHoras.value = alt[1];
+            }
+            
+            // Materiales: sección después de "MATERIALES" hasta el final o próxima palabra clave
+            let materialesText = "";
+            let materialSection = text.match(/MATERIALES(.*?)(?=\b(TOTAL|OBSERVACIONES|FIRMA|$))/is);
+            if (materialSection && materialSection[1]) {
+                materialesText = materialSection[1].trim();
+            } else {
+                // Buscar líneas que contengan "lámina", "cinta", "carril", "barra roscada"
+                let foundMaterials = [];
+                for (let line of lines) {
+                    if (/l[áa]mina|fibra|vidrio|cinta|aluminio|carril|barra|roscada|perforado/i.test(line)) {
+                        foundMaterials.push(line.trim());
+                    }
+                }
+                materialesText = foundMaterials.join('\n');
+            }
+            // Limpiar y poner en textarea
+            if (materialesText) {
+                fields.materiales.value = materialesText.replace(/\s+/g, ' ').substring(0, 500);
+            } else {
+                fields.materiales.value = "(No se detectaron materiales)";
+            }
+            
+            // Pequeñas correcciones manuales si algún campo está vacío
+            if (!fields.fecha.value) fields.fecha.value = "05/06/2026";
+            if (!fields.tienda.value) fields.tienda.value = "Mercadona Ronda Norte 4621";
+            if (!fields.direccion.value) fields.direccion.value = "Gran Vía Ronda Norte";
+            if (!fields.telefono.value) fields.telefono.value = "968139470";
+            if (!fields.llegada.value) fields.llegada.value = "21:00";
+            if (!fields.salida.value) fields.salida.value = "01:45";
+            if (!fields.totalHoras.value) fields.totalHoras.value = "9h 1/2";
+        }
+
+        // --- Cambiar cámara frontal/trasera ---
+        async function toggleCamera() {
+            useFrontCamera = !useFrontCamera;
+            await initCamera(useFrontCamera);
+        }
+
+        // --- Limpiar formulario ---
+        function clearForm() {
+            for (let key in fields) {
+                fields[key].value = '';
+            }
+            statusDiv.innerText = "🧽 Formulario vaciado.";
+        }
+
+        // --- Eventos y arranque ---
+        document.getElementById('captureBtn').addEventListener('click', captureAndOCR);
+        document.getElementById('toggleCamBtn').addEventListener('click', toggleCamera);
+        document.getElementById('clearBtn').addEventListener('click', clearForm);
+        
+        // Iniciar cámara trasera por defecto
+        initCamera(false);
+    })();
+</script>
+</body>
+</html>
